@@ -345,21 +345,49 @@ function sweepGrid(){
 }
 
 // ── jev ──────────────────────────────────────────────────────────────────────
+let inFlight = null;
+function cancelHunt(){
+  runId++;
+  if (inFlight){
+    inFlight.abort();
+    $("callmeta").textContent = "";
+  }
+  $("rec").classList.remove("on");
+  overlay = null;
+}
+
 async function askJev(rid){
   const shot = camFrame();
   $("tcam").src = shot;
   callNo++; pending();
   $("callmeta").textContent = `#${callNo} · …`;
-  const t0 = performance.now();
-  const res = await fetch("api/box", {method:"POST", headers:{"Content-Type":"application/json"},
-    body: JSON.stringify({cam: shot, destination: target.jpeg})});
-  if (rid !== runId) return null;
-  const r = await res.json().catch(()=>({error:"bad response"}));
-  if (!res.ok || r.error){ err(r.error || `HTTP ${res.status}`); throw new Error(r.error); }
-  err(""); r.rtt = performance.now() - t0;
-  if (r.model) $("model").textContent = r.model.toUpperCase();
-  showResult(r);
-  return r;
+  const controller = new AbortController();
+  inFlight = controller;
+  const timer = setTimeout(() => controller.abort(), 20000);
+  try {
+    const res = await fetch("api/box", {method:"POST", signal:controller.signal,
+      headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({cam: shot, destination: target.jpeg})});
+    const r = await res.json().catch(()=>({error:"bad response"}));
+    if (rid !== runId) return null;
+    if (!res.ok || r.error){
+      err(r.error || `HTTP ${res.status}`);
+      if (res.status >= 400 && res.status < 500){ setPlaying(false); return null; }
+      throw new Error(r.error);
+    }
+    err("");
+    if (r.model) $("model").textContent = r.model.toUpperCase();
+    showResult(r);
+    return r;
+  } catch (e) {
+    if (rid !== runId) return null;
+    if (controller.signal.aborted) err("Request timed out.");
+    else if (e instanceof TypeError) err("Couldn’t reach the server.");
+    throw e;
+  } finally {
+    clearTimeout(timer);
+    if (inFlight === controller) inFlight = null;
+  }
 }
 
 async function hunt(rid){
@@ -376,7 +404,10 @@ async function hunt(rid){
       if (Math.hypot(p.x-cam.x, p.y-cam.y) > 4){ overlay = null; await flyTo(p.x, p.y, 750, rid); }
       if (rid !== runId) return;
       let r;
-      try { r = await askJev(rid); } catch { if (++fails > 4) { status("READY"); return; } await sleep(900); continue; }
+      try { r = await askJev(rid); } catch {
+        if (++fails > 4){ setPlaying(false); return; }
+        await sleep(900); continue;
+      }
       if (!r) return;
       if ((r.seen ?? 0) > THR){
         if (await approach(r, rid)) return;
@@ -387,7 +418,7 @@ async function hunt(rid){
       }
     }
   }
-  status("READY"); $("rec").classList.remove("on");
+  if (rid === runId) setPlaying(false);
 }
 
 async function approach(r, rid){
@@ -402,7 +433,7 @@ async function approach(r, rid){
     if (off < 0.09){ arrived(); return true; }
     head("Code flies", "to it.");
     overlay = {box:r.box, arrow:true, t0:performance.now()};
-    await sleep(500);
+    await sleep(500); if (rid !== runId) return true;
     const x0 = clampX(cam.x) - V/2, y0 = clampY(cam.y) - V/2;
     overlay = null;
     await flyTo(x0 + cx*V, y0 + cy*V, 900, rid);
@@ -434,25 +465,31 @@ async function autoNext(rid){
 
 // ── choosing a destination ───────────────────────────────────────────────────
 async function pick(t){
-  runId++; const rid = runId;
-  zz = false; overlay = null; pending(); err("");
-  if (!t.img){ t.img = await load(t.src); }
+  cancelHunt(); const rid = runId;
+  zz = false; pending(); err("");
+  try { if (!t.img) t.img = await load(t.src); }
+  catch {
+    if (rid === runId){ setPlaying(false); err("Couldn’t load that photo."); }
+    return;
+  }
+  if (rid !== runId) return;
   if (!t.jpeg) t.jpeg = padSquare(t.img);
   target = t;
   $("dimg").style.opacity = 0;
-  setTimeout(()=>{ $("dimg").src = t.src; $("dimg").style.opacity = 1; }, 150);
+  setTimeout(()=>{ if (target !== t) return; $("dimg").src = t.src; $("dimg").style.opacity = 1; }, 150);
   $("tdst").src = t.jpeg;
   document.querySelectorAll("#targets .t").forEach(el => el.classList.toggle("sel", el.dataset.id === t.id));
   if (firstTarget){ head("Show it", "a photo."); firstTarget = false; }
   else head(...SWAPS[swapNo++ % SWAPS.length]);
   status("READY");
   await sleep(700);
-  if (rid === runId) hunt(rid);
+  if (!world) await roomReady;
+  if (rid === runId && world) hunt(rid);
 }
 
 function setPlaying(on){
   playing = on; $("play").textContent = on ? "PAUSE" : "PLAY";
-  if (!on){ runId++; status("READY"); $("rec").classList.remove("on"); overlay = null; }
+  if (!on){ cancelHunt(); status("READY"); }
 }
 $("play").onclick = () => { if (playing) setPlaying(false); else { setPlaying(true); pick(target || TARGETS[0]); } };
 $("dest").onclick = () => { const i = TARGETS.findIndex(t => t.id === target?.id); pick(TARGETS[(i+1) % TARGETS.length]); if (!playing) setPlaying(true); };
@@ -460,25 +497,27 @@ $("dest").onclick = () => { const i = TARGETS.findIndex(t => t.id === target?.id
 async function fileToImage(f){
   const url = URL.createObjectURL(f);
   try { return await load(url); } catch { err("Couldn't read that image."); return null; }
+  finally { URL.revokeObjectURL(url); }
 }
 $("up").onclick = () => $("fup").click();
 $("fup").onchange = async e => {
   const f = e.target.files[0]; e.target.value = ""; if (!f) return;
   const img = await fileToImage(f); if (!img) return;
-  const t = {id:"you", src:img.src, name:"it", img};
+  const jpeg = padSquare(img);
+  const t = {id:"you", src:jpeg, name:"it", img, jpeg};
   addThumb(t, true); setPlaying(true); pick(t);
 };
 $("upscene").onclick = () => $("fscene").click();
 $("fscene").onchange = async e => {
   const f = e.target.files[0]; e.target.value = ""; if (!f) return;
   const img = await fileToImage(f); if (!img) return;
-  setWorld(img); if (target){ setPlaying(true); pick(target); }
+  setWorld(img); setPlaying(true); pick(target || TARGETS[0]);
 };
 
 function addThumb(t, front){
   document.querySelector(`#targets .t[data-id="${t.id}"]`)?.remove();
   const d = document.createElement("div"); d.className = "t"; d.dataset.id = t.id;
-  d.innerHTML = `<img alt="${t.name}" src="${t.src}">`;
+  const img = new Image(); img.alt = t.name; img.src = t.src; d.append(img);
   d.onclick = () => { setPlaying(true); pick(t); };
   front ? $("targets").prepend(d) : $("targets").append(d);
 }
@@ -489,11 +528,17 @@ function setWorld(img){
   cam.x = V/2; cam.y = V/2;
 }
 
-(async function init(){
+const roomReady = (async function init(){
   TARGETS.forEach(t => addThumb(t));
-  setWorld(await load("img/room.jpg"));
+  try {
+    const room = await load("img/room.jpg");
+    if (!world) setWorld(room);
+  } catch {
+    if (!world){ setPlaying(false); err("Couldn't load the room."); return; }
+  }
   $("tcam").src = camFrame();
-  pick(TARGETS[0]);
+  // A pause or a selection during loading takes precedence over autoplay.
+  if (runId === 0) pick(TARGETS[0]);
 })();
 </script>
 </body>
