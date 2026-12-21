@@ -78,3 +78,23 @@ def test_pause_while_room_loads(page):
     # Wait through the startup delay. A paused page must never start a paid call.
     page.wait_for_timeout(1000)
     expect(page.locator("#callmeta")).to_be_empty()
+
+
+@pytest.mark.parametrize("width,height", [(382, 580), (594, 368), (669, 867), (951, 585)])
+def test_responsive_camera_and_controls(page, width, height):
+    page.route(f"{ORIGIN}/api/box", lambda route: route.fulfill(status=429, json={"error": "test"}))
+    page.set_viewport_size({"width": width, "height": height})
+    page.goto(ORIGIN)
+    expect(page.locator("#targets .t")).to_have_count(4)
+    for control in page.locator("button, #rthr").all():
+        box = control.bounding_box()
+        assert min(box["width"], box["height"]) >= 44
+        assert 0 <= box["x"] <= width - box["width"]
+    if width > height:
+        call = page.locator("#call").bounding_box()
+        camera = page.locator("#cam").bounding_box()
+        assert call["x"] + call["width"] <= camera["x"]
+        assert camera["x"] + camera["width"] - call["x"] >= width * 0.85
+        for panel in page.locator("#cam, #tray, #thr").all():
+            box = panel.bounding_box()
+            assert 0 <= box["y"] <= height - box["height"]
