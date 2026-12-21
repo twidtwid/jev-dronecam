@@ -29,6 +29,38 @@ else:
 
 A slider in the page sets the threshold, so you can watch the drone get pickier or greedier.
 
+## Architecture
+
+The browser runs the flight loop. It crops a 640 × 640 frame from the room and pads
+the destination to 512 × 512. Each step sends both JPEGs to jev through the Python
+server. The original room file stays in the browser. The sweep can reveal the room one frame at a time.
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant S as server.py
+    participant J as TypeSafe / jev
+    B->>S: GET /
+    S-->>B: HTML, JavaScript and photos
+    loop One step of the hunt
+        B->>S: POST /api/box with cam and destination
+        Note over S: Check images<br/>and call budget
+        S->>J: Ask where and seen together
+        J-->>S: Box and scores
+        S-->>B: Coordinates, scores, timing and model
+        Note right of B: Fly or sweep
+    end
+```
+
+`POST /api/box` accepts `application/json` with a single `Content-Length` up to
+4,200,000 bytes. Both fields accept bare base64 or a `data:image/jpeg;base64,` URL.
+The server checks JPEG start and end markers and caps each decoded image at
+1,500,000 bytes. Only the server sends the API key to TypeSafe.
+
+Invalid input leaves the call budget untouched. A full budget returns HTTP 429
+and pauses the hunt. Press **PLAY** to try again. Pausing or changing targets
+discards late replies. A request already sent to jev can still count toward usage.
+
 ## Why gate on `seen`, not box confidence
 
 A Box question always returns a box, even when the object is not in the frame. Its confidence
@@ -56,7 +88,7 @@ Autoplay tours the four built-in targets once and stops, so an idle tab does not
 
 ## Run it locally
 
-You need Python 3.10+ and a TypeSafe API key. There are no dependencies.
+You need Python 3.10+ and a TypeSafe API key. The server uses only the Python standard library.
 
 ```bash
 git clone https://github.com/twidtwid/jev-dronecam
@@ -73,7 +105,28 @@ Open http://127.0.0.1:9470.
 | `DRONECAM_HOST` | `127.0.0.1` | use `0.0.0.0` in a container or VM |
 | `DRONECAM_MODEL` | `jev-1.14.0` | |
 
-The server caps calls at 90 a minute. For a public deployment, use a key with a spend limit too.
+Each server process shares a limit of 90 calls per minute across all visitors.
+For a public deployment, use a key with a spend limit too.
+
+## Run the checks
+
+From a virtual environment at the repo root, run the same server tests and Ruff checks as CI.
+The tests start a loopback server and simulate TypeSafe responses. They need no API key.
+
+```bash
+python -m pip install -r requirements-dev.txt
+python -m pytest -q
+ruff check .
+ruff format --check .
+```
+
+With Google Chrome installed, you can also run the browser tests. They serve the
+page and images from disk and simulate delayed replies and rate limits.
+
+```bash
+python -m pip install playwright==1.66.1
+python -m pytest -q tests/browser.py
+```
 
 ## Deploy
 
